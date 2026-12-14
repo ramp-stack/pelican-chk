@@ -6,8 +6,17 @@ description = "Pelican UI rendering for CHK applications."
 license = "BSD-3-Clause"
 
 [dependencies]
+include_dir = "0.7.4"
+ramp = {package = "ramp2", version = "3.0.4"}
 chk = {path = "../chk"}
 pelican_ui = {path = "../pelican_ui"}
 prism = {package = "prism2", version = "3.1.0"}
 ptsd = {package = "ptsd2", version = "0.2.0", git = "https://github.com/ramp-stack/ptsd", rev = "965e94c3094e0e871381b34d9b0ba9976232b10e"}
 uuid = {version = "1.16.0", features = ["v4", "js"]}
+
+air = "4.0.1"
+base64 = "0.22"
+moderation = {path = "../moderation", features = ["media-models"]}
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+dyn-clone = "1"
