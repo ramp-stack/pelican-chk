@@ -1,0 +1,13 @@
+[package]
+name = "pelican-chk"
+version = "0.1.0"
+edition = "2024"
+description = "Pelican UI rendering for CHK applications."
+license = "BSD-3-Clause"
+
+[dependencies]
+chk = {path = "../chk"}
+pelican_ui = {path = "../pelican_ui"}
+prism = {package = "prism2", version = "3.1.0"}
+ptsd = {package = "ptsd2", version = "0.2.0", git = "https://github.com/ramp-stack/ptsd", rev = "965e94c3094e0e871381b34d9b0ba9976232b10e"}
+uuid = {version = "1.16.0", features = ["v4", "js"]}
