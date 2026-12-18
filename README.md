@@ -1,63 +1,64 @@
 # pelican-chk
 
-Pelican's presentation and platform integration for CHK. The independent CHK crate is
-re-exported as `pelican_chk::chk`.
+Pelican UI renders the app definitions provided by CHK. Use CHK through the
+`pelican_chk::chk` re-export.
 
-## Present independent CHK definitions
-
-Build a form with `chk::Step::form`, `chk::FormItem`, and `chk::Input`, then convert it:
+Once `Orange` implements `chk::App`, connect it to the native application entry point:
 
 ```rust
-use pelican_chk::chk::{Action, FormComplete, FormItem, Input, Step};
+use pelican_chk::{
+    chk, Application, Drawable, PelicanApplication, NativeContext, Theme,
+};
 
-let definition = Step::form(
-    "Add contact",
-    vec![FormItem::required("AirName", Input::text(""))],
-    Action::new("Add", |answers| {
-        if let Some(pelican_chk::chk::State::Text(name)) = answers.get(0) {
-            println!("Adding {name}");
-        }
-        FormComplete::Continue
-    }),
-);
-let page = pelican_chk::Page::from(definition);
+impl PelicanApplication for Orange {
+    fn name() -> String {"Orange".into()}
+
+    fn new(ctx: &mut NativeContext) -> impl Drawable {
+        Application::new::<Orange>(ctx, Theme::default())
+    }
+}
+
+pelican_chk::run!(Orange);
 ```
 
-The adapter maps questions to native controls, preserves the title and submit label,
-and sends their values through CHK's validation before invoking the action. Independent
-flows convert through `pelican_chk::Flow::from`. `PelicanUi::application` presents a
-`chk::App` in an existing context and theme.
+`Application::new` receives a native Pelican `Theme`, creates the CHK context, and
+renders the app's roots. Replace `Theme::default()` with the configured Pelican theme
+for the app. There is no additional bridge-specific `App` trait.
 
-## Platform applications
+The application name comes from `PelicanApplication::name`; `chk::App` only defines
+roots and optional terms.
 
-`pelican_chk::App` configures the platform integration used by Orange, including roots,
-theme, invitations, moderation and media filtering. Use `pelican_chk::Application<A>`
-as the Prism application entry point. Platform types are exported at the crate root;
-`pelican_chk::chk` always refers to the independent core.
+`ActivityView` maps CHK activities, displays, inputs, and actions to native Pelican
+components. `Application` presents optional terms before opening the roots when the
+active profile has not accepted them.
 
-Pelican is selected by depending on this bridge. There is no `DesignSystem` trait or
-associated type to configure here. `Appearance` builds the concrete Pelican theme.
+`Activity::Collect` becomes a flow with one `Get` per page. Continue validates the
+current question and advances; on the last page it submits all answers in their
+original order. Back returns to the existing input widgets. An empty collection
+keeps a single confirmation page, and submission errors stay on the last page.
 
-`page`, `form`, `items`, `application` and `accounts` own native composition and app lifecycle,
-accounts, live AIR integration, and the existing profile/messaging page presets.
-`renderer` maps those native presentation choices to Pelican widgets. `definition`
-maps independent CHK descriptions into those components.
+For a library app with a desktop companion binary, use the existing library name in
+the binary's entry point. For example, when the library is named `main`:
 
-AIR contract definitions remain in CHK. Public extension traits in `extensions` add
-platform operations and page presets to those contracts without duplicating the
-contracts or giving CHK a dependency on Prism or PTSD.
+```rust
+pelican_chk::binary!(main);
+```
 
-Native actions hold presentation callbacks, native flows, or a shared `chk::Action`.
-CHK actions have concrete submissions and vectors of steps. `PelicanUi::execute` handles
-platform capabilities and calls CHK's shared actions with the existing AIR handle.
-Orange uses that same path.
+The bridge declares only `Application` and `ActivityView`. Native widgets, scrolling,
+media players, and navigation come from Pelican UI and PTSD. All bridge source is in
+`src/lib.rs`.
 
-A `chk::Step` becomes one native page. A `Vec<chk::Step>` becomes
-an ordered sequence; field positions, validation, and submission decisions remain in
-CHK. The core does not use the term page or depend on graphical navigation.
+Message displays receive a room ID and an optional vector of message IDs. `None`
+shows all visible messages; `Some(ids)` shows those messages in room order, and an
+empty vector shows none. The bridge watches AIR changes and refreshes the message
+list while preserving its composer and the other inputs. Native scrolling renders
+up to 20 message rows at a time.
 
-Applications can use `pelican_chk::run!`, `pelican_chk::binary!`, and the re-exported
-`include_dir` for startup and bundled resources without direct UI or platform dependencies.
+`ActivityView::media(progress, playback_mode)` converts an existing
+`moderation::filtering::MediaProgress` into the `Watch` accepted by a Pelican message's
+`media` field. It passes the source, playable range, and cover/playback state without
+giving Pelican UI access to the review. The caller supplies the review and chooses
+the native playback mode; this adapter does not start classification.
 
-Both app interfaces make terms optional. With no terms, the application opens directly;
-with terms, the acceptance screen appears only for a profile that has not accepted them.
+Other displays render the values supplied by CHK. Existing applications using the
+previous bridge API need to adopt this entry point and CHK's current definitions.
