@@ -192,7 +192,11 @@ impl Application {
         air: chk::Air, on_new: Option<fn(&chk::Air, &chk::Instance<C>)>,
     ) -> Watch<u64> {
         let catalog = air.instances::<C>();
-        Watch::new((air, catalog.list(), catalog, 0u64), async move |(air, known, catalog, tick)| {
+        let initial = catalog.list();
+        if let Some(on_new) = on_new {
+            for instance in initial.values() {on_new(&air, instance);}
+        }
+        Watch::new((air, initial, catalog, 0u64), async move |(air, known, catalog, tick)| {
             let mut missing = false;
             for (id, instance) in catalog.list() {
                 if let Entry::Vacant(entry) = known.entry(id) {
@@ -658,9 +662,13 @@ impl ActivityView {
         ));
         let bumper = match &activity {
             chk::Activity::View {primary, secondary, ..} => {
-                let action = |action: &chk::Action| {
-                    (ActivityView::button_label(action.label()), ActivityView::callback(action.clone(), None))
-                };
+                let replace = !root && confirmation;
+                let action = |action: &chk::Action| (
+                    ActivityView::button_label(action.label()),
+                    ActivityView::action_callback(
+                        action.clone(), None, replace && matches!(action, chk::Action::Run {..}),
+                    ),
+                );
                 match (root, primary.as_ref().map(action), secondary.as_ref().map(action)) {
                     (_, None, None) => None,
                     (false, Some((label, mut on_click)), secondary) => Some(Bumper::stack(
@@ -1748,6 +1756,11 @@ impl ActivityView {
         }
     }
     pub fn callback(action: chk::Action, target: Option<Uuid>) -> Box<dyn pelican_ui::Callback> {
+        ActivityView::action_callback(action, target, false)
+    }
+    pub fn action_callback(
+        action: chk::Action, target: Option<Uuid>, replace: bool,
+    ) -> Box<dyn pelican_ui::Callback> {
         if matches!(action, chk::Action::PickImage) && let Some(id) = target {
             return Box::new(move |ctx: &mut Context, _: &Theme| {
                 ctx.emit(ptsd::avatar::AvatarEvent::Upload(id));
@@ -1775,6 +1788,10 @@ impl ActivityView {
                     Ok(chk::Outcome::Confirmation {title, message, avatar}) => {
                         let next = ActivityView::confirmation(ctx, theme, title, message, avatar);
                         ctx.emit(NavigationEvent::restart(Flow::new(vec![Box::new(next)], None)));
+                    }
+                    Ok(chk::Outcome::Open(activity)) if replace => {
+                        let flow = ActivityView::flow(ctx, theme, activity, false, None);
+                        ctx.emit(NavigationEvent::restart(flow));
                     }
                     Ok(chk::Outcome::Open(activity)) => ActivityView::show(
                         ctx, theme, activity, target.map(|id| Rc::new(move |ctx: &mut Context, value| {
