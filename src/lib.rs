@@ -36,7 +36,7 @@ use std::{
 };
 
 type ReceiveValue = dyn Fn(&mut Context, Result<chk::Value, chk::ListItem>);
-type MessageEntry = (ChatMessage, bool, u64, Option<Option<bool>>);
+type MessageEntry = (ChatMessage, bool, u64, Option<Option<bool>>, Option<(chk::profile::Profile, Option<String>)>);
 type MessageSnapshot = (u64, Rc<Vec<MessageEntry>>, Option<String>);
 type MessageSource = (MessageSnapshot, Watch<MessageSnapshot>);
 type RootsFn = fn(&chk::Context) -> Vec<chk::Root>;
@@ -80,6 +80,7 @@ pub struct Application {
     #[skip] avatars: Vec<Option<Watch<AvatarContent>>>,
     #[skip] link: Option<chk::link::DeviceLink>,
     #[skip] invitations: Option<Invitations<chk::Name>>,
+    #[skip] app_links: Invitations<String>,
     #[skip] roots: RootsFn,
     #[skip] terms: fn() -> Option<Vec<(String, String)>>,
     #[skip] owner: chk::Name,
@@ -88,22 +89,35 @@ pub struct Application {
 
 impl Application {
     pub fn theme(appearance: chk::Appearance, assets: &Vec<include_dir::Dir<'static>>) -> Theme {
-        match appearance {
+        let mut theme = match appearance {
             chk::Appearance::Dark(color) => Theme::dark(
                 assets, Color::from_canvas(prism::drawable::Color(color.r, color.g, color.b, color.a)),
             ),
             chk::Appearance::Light(color) => Theme::light(
                 assets, Color::from_canvas(prism::drawable::Color(color.r, color.g, color.b, color.a)),
             ),
+        };
+        for (icon, asset) in [
+            (Icons::Back, "left"), (Icons::Forward, "right"),
+            (Icons::Cancel, "close"), (Icons::X, "close"),
+            (Icons::Checkmark, "check"), (Icons::DownArrow, "down"),
+            (Icons::Capture, "camera"), (Icons::Report, "warning"),
+        ] {
+            if theme.brand().svgs.contains_key(&format!("icons/{icon}")) {continue;}
+            if let Some(svg) = theme.brand().svgs.get(&format!("icons/{asset}")).cloned() {
+                theme.icons_mut().insert_svg(icon, svg);
+            }
         }
+        theme
     }
 
     pub fn new<A: chk::App>(ctx: &mut Context, assets: &Vec<include_dir::Dir<'static>>) -> Application {
         let theme = Application::theme(A::appearance(), assets);
-        let app = chk::Context::new(
-            &ctx.air,
-            ctx.hardware.downcast_ref::<ramp::hardware::Hardware>().unwrap().0.clone(),
-        );
+        let hardware = ctx.hardware.downcast_ref::<ramp::hardware::Hardware>().unwrap().0.clone();
+        if let Some(visibility) = ctx.resource::<chk::profile::ProfileVisibility>() {
+            chk::Accounts::initialize(ctx.air.me(), &hardware, visibility);
+        }
+        let app = chk::Context::new(&ctx.air, hardware);
         if ctx.resource::<moderation::ModerationConfig>().is_some() {
             moderation::ModerationConfig::initialize(
                 app.accounts.profiles().iter().map(|account| app.air_for(account)),
@@ -118,11 +132,24 @@ impl Application {
             ctx, &theme, roots, live.then_some(A::roots as RootsFn), &refresh,
         );
         let invitations = ctx.resource::<Invitations<chk::Name>>();
-        if let Some(invitations) = &invitations {invitations.attach(&ctx.hardware);}
+        let app_links = Invitations::new(
+            |url: String| url,
+            |url| A::open_link(url).map(|_| url.to_string()),
+            |ctx, url| {
+                if let Some(action) = A::open_link(&url) {
+                    let theme = ctx.resource::<Theme>().unwrap();
+                    ActivityView::callback(action, None)(ctx, &theme);
+                }
+            },
+        );
+        let (incoming, contacts) = (app_links.clone(), invitations.clone());
+        ctx.hardware.listen_app_links(move |url| {
+            incoming.receive(url) || contacts.as_ref().is_some_and(|contacts| contacts.receive(url))
+        });
         Application {
             layout: Stack::fill(), interface, ready, refresh,
             air: Application::watch(ctx.air.clone()), badges, avatars, link: None,
-            invitations,
+            invitations, app_links,
             roots: A::roots, terms: A::terms, owner: app.air().me(), theme,
         }
     }
@@ -180,6 +207,11 @@ impl Application {
                 }
                 chk::Visual::Identity(name) => {
                     let avatar = Watch::shared(ActivityView::identity_avatar(&app, name));
+                    avatars.push(Some(avatar.clone()));
+                    RootInfo::avatar(avatar, &root.label, page, badge)
+                }
+                chk::Visual::Image(image) => {
+                    let avatar = Watch::shared(AvatarContent::Image(image));
                     avatars.push(Some(avatar.clone()));
                     RootInfo::avatar(avatar, &root.label, page, badge)
                 }
@@ -270,9 +302,13 @@ impl Application {
         if roots.len() == self.badges.len() {
             for ((badge, avatar), root) in self.badges.iter_mut().zip(&mut self.avatars).zip(roots) {
                 if badge.value() != root.badge {badge.set(root.badge);}
-                if let (Some(avatar), chk::Visual::Identity(name)) = (avatar, root.content) {
-                    let next = ActivityView::identity_avatar(&app, name);
-                    if avatar.value() != next {avatar.set(next);}
+                if let Some(avatar) = avatar {
+                    let next = match root.content {
+                        chk::Visual::Identity(name) => Some(ActivityView::identity_avatar(&app, name)),
+                        chk::Visual::Image(image) => Some(AvatarContent::Image(image)),
+                        chk::Visual::Icon(_) => None,
+                    };
+                    if let Some(next) = next && avatar.value() != next {avatar.set(next);}
                 }
             }
         }
@@ -302,6 +338,13 @@ impl OnChange<u64> for Application {
 impl OnChange<ListenCallback<Invitations<chk::Name>>> for Application {
     fn on_change(&mut self, ctx: &mut Context, callback: ListenCallback<Invitations<chk::Name>>) {
         callback(self.invitations.as_mut().unwrap(), ctx);
+    }
+}
+
+#[on_change(self.app_links.changed())]
+impl OnChange<ListenCallback<Invitations<String>>> for Application {
+    fn on_change(&mut self, ctx: &mut Context, callback: ListenCallback<Invitations<String>>) {
+        callback(&mut self.app_links, ctx);
     }
 }
 
@@ -352,7 +395,9 @@ pub struct ActivityView {
     utility_badge: Watch<bool>,
     image: Option<prism::hardware::Picked<prism::hardware::Image>>,
     video: Option<prism::hardware::Picked<prism::hardware::Media>>,
+    picking_photo: Option<(Uuid, prism::hardware::Picked<prism::hardware::Image>)>,
     receive: Option<Rc<ReceiveValue>>,
+    completed: Rc<RefCell<Option<chk::Outcome>>>,
     loading: Option<pelican_ui::task::LocalTask<Rc<PageLoader>>>,
     rendered: Cell<bool>,
     attachment: Rc<RefCell<Option<chk::Value>>>,
@@ -381,7 +426,8 @@ impl ActivityView {
         let title = match &activity {
             chk::Activity::View {..} => "",
             chk::Activity::ViewAndEdit {title, ..} | chk::Activity::ViewAndInput {title, ..}
-            | chk::Activity::Collect {title, ..} | chk::Activity::Search {title, ..} => title,
+            | chk::Activity::Search {title, ..} => title,
+            chk::Activity::Collect {steps, ..} => &steps.first().unwrap().0,
         };
         let header = if root {Header::home(theme, title, None)}
             else {Header::stack(theme, title, None)};
@@ -400,7 +446,8 @@ impl ActivityView {
             ), None),
             activity: Some(activity), items: Rc::new(RefCell::new(vec![])), refresh: None,
             theme: theme.clone(), fields: vec![], messages: vec![], root, root_source: None,
-            utility_badge: Watch::shared(false), image: None, video: None, receive,
+            utility_badge: Watch::shared(false), image: None, video: None, picking_photo: None, receive,
+            completed: Rc::default(),
             loading: Some(loading), rendered: Cell::new(false), attachment: Rc::new(RefCell::new(None)),
             hidden_composer: None, composer_error: None,
         }
@@ -417,7 +464,8 @@ impl ActivityView {
             ), bumper),
             activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
             theme: theme.clone(), fields: vec![], messages: vec![], root: false, root_source: None,
-            utility_badge: Watch::shared(false), image: None, video: None, receive: None,
+            utility_badge: Watch::shared(false), image: None, video: None, picking_photo: None, receive: None,
+            completed: Rc::default(),
             loading: Some(pelican_ui::Task::defer(loading)), rendered: Cell::new(false),
             attachment: Rc::new(RefCell::new(None)), hidden_composer: None, composer_error: None,
         }
@@ -452,10 +500,19 @@ impl ActivityView {
         let view_items = view_content.as_ref().map(|(_, items)| items.as_slice());
         let items = Rc::new(RefCell::new(match &activity {
             chk::Activity::ViewAndEdit {items, ..} => items(&app),
+            chk::Activity::Collect {steps, ..} => steps.first().unwrap().1.clone(),
             _ => Vec::new(),
         }));
-        let scan_only = matches!(&activity, chk::Activity::Collect {gets, ..}
-            if gets.len() == 1 && matches!(gets[0], chk::Get::ScanQr {..}));
+        let scan_only = matches!(&activity, chk::Activity::Collect {..}) && {
+            let items = items.borrow();
+            let gets = ActivityView::questions(&activity, &items);
+            gets.len() == 1 && matches!(gets[0], chk::Get::ScanQr {..})
+        };
+        let photo_only = matches!(&activity, chk::Activity::Collect {..}) && {
+            let items = items.borrow();
+            let gets = ActivityView::questions(&activity, &items);
+            gets.len() == 1 && matches!(gets[0], chk::Get::Photo {..})
+        };
         let confirmation = matches!(view_items,
             Some([chk::Display::Avatar {..}, chk::Display::Text(_)]));
         let media_only = matches!(view_items, Some([chk::Display::Photo(_) | chk::Display::Video(_)]));
@@ -467,7 +524,8 @@ impl ActivityView {
             chk::Activity::View {utility, ..} => (&view_content.as_ref().unwrap().0, utility.as_ref()),
             chk::Activity::ViewAndEdit {title, utility, ..}
             | chk::Activity::ViewAndInput {title, utility, ..} => (title, utility.as_ref()),
-            chk::Activity::Collect {title, ..} | chk::Activity::Search {title, ..} => (title, None),
+            chk::Activity::Search {title, ..} => (title, None),
+            chk::Activity::Collect {steps, ..} => (&steps.first().unwrap().0, None),
         };
         let utility_raw = utility;
         let (utility, badge) = match utility {
@@ -480,7 +538,7 @@ impl ActivityView {
         let utility_badge = Watch::shared(badge);
         let room_id = match &activity {
             chk::Activity::ViewAndInput {content, ..} => content.iter().find_map(|display| match display {
-                chk::Display::Messages {room, ..} => Some(*room),
+                chk::Display::Messages {room, supplied: None, ..} => Some(*room),
                 _ => None,
             }),
             _ => None,
@@ -523,24 +581,46 @@ impl ActivityView {
                     children.push(view);
                 }
             }
-            chk::Activity::Collect {gets, instructions, ..} => {
+            chk::Activity::Collect {..} => {
+                let items = items.borrow();
                 if scan_only {
+                    let (get, value) = items.iter().find_map(|item| match item {
+                        chk::Item::Edit(get, value) => Some((get, value)),
+                        chk::Item::Display(_) => None,
+                    }).unwrap();
                     let id = Uuid::new_v4();
                     fields.push((children.len(), id));
-                    children.push(ActivityView::input(ctx, theme, id, &gets[0], None, true, receive.clone()));
-                    if let Some(instructions) = instructions && !instructions.trim().is_empty() {
-                        children.push(Box::new(Text::linked(
-                            theme, instructions, TextSize::Md, TextStyle::Secondary, Align::Center, None, false,
-                        )));
+                    children.push(ActivityView::input(ctx, theme, id, get, Some(value), true, receive.clone()));
+                    for item in &*items {
+                        if let chk::Item::Display(display) = item {
+                            if let chk::Display::Text(instructions) = display {
+                                if !instructions.trim().is_empty() {
+                                    children.push(Box::new(Text::linked(
+                                        theme, instructions, TextSize::Md, TextStyle::Secondary, Align::Center, None, false,
+                                    )));
+                                }
+                            } else {
+                                let (view, source) = ActivityView::display(ctx, theme, display.clone());
+                                if let Some(source) = source {messages.push((children.len(), source));}
+                                children.push(view);
+                            }
+                        }
                     }
                 } else {
-                    if let Some(instructions) = instructions {
-                        children.push(ActivityView::display(ctx, theme, chk::Display::Text(instructions.clone())).0);
-                    }
-                    for get in gets {
-                        let id = Uuid::new_v4();
-                        fields.push((children.len(), id));
-                        children.push(ActivityView::input(ctx, theme, id, get, None, true, None));
+                    let single = ActivityView::questions(&activity, &items).len() == 1;
+                    for item in &*items {
+                        children.push(match item {
+                            chk::Item::Display(display) => {
+                                let (view, source) = ActivityView::display(ctx, theme, display.clone());
+                                if let Some(source) = source {messages.push((children.len(), source));}
+                                view
+                            }
+                            chk::Item::Edit(get, value) => {
+                                let id = Uuid::new_v4();
+                                fields.push((children.len(), id));
+                                ActivityView::input(ctx, theme, id, get, Some(value), single, None)
+                            }
+                        });
                     }
                 }
             }
@@ -560,7 +640,7 @@ impl ActivityView {
                     });
                 }
             }
-            chk::Activity::Search {title, placeholder, items, empty, ..} => {
+            chk::Activity::Search {title, placeholder, ..} => {
                 let placeholder = if title.trim().is_empty() {
                     placeholder.clone()
                 } else {
@@ -569,9 +649,7 @@ impl ActivityView {
                 children.push(Box::new(TextInput::new(
                     theme, Uuid::new_v4(), None, None, Some(&placeholder), None, None,
                 )));
-                children.push(ActivityView::display(ctx, theme, chk::Display::List {
-                    items: items.clone(), empty: empty.clone(),
-                }).0);
+                children.push(ActivityView::search_results(ctx, theme, &activity, ""));
             }
         }
         if matches!(activity, chk::Activity::Collect {..} | chk::Activity::ViewAndEdit {..}) {
@@ -637,7 +715,7 @@ impl ActivityView {
             chk::Activity::ViewAndInput {..} => Offset::End,
             chk::Activity::View {..}
                 if matches!(view_items, Some([chk::Display::QrCode {..}])) => Offset::Center,
-            _ if scan_only || confirmation || media_only => Offset::Center,
+            _ if scan_only || photo_only || confirmation || media_only => Offset::Center,
             _ => Offset::Start,
         };
         let validation = activity.clone();
@@ -683,8 +761,12 @@ impl ActivityView {
             chk::Activity::ViewAndEdit {..} if fields.is_empty() => None,
             chk::Activity::Collect {..} | chk::Activity::ViewAndEdit {..} => {
                 let id = content.id();
+                let label = match &activity {
+                    chk::Activity::Collect {submit_label, ..} => submit_label.as_str(),
+                    _ => "Save",
+                };
                 Some(Bumper::stack(
-                    theme, Some(if matches!(activity, chk::Activity::ViewAndEdit {..}) {"Save"} else {"Continue"}),
+                    theme, Some(&ActivityView::button_label(label)),
                     move |ctx: &mut Context, _: &Theme| ctx.emit(TextInputEvent::Submit {id}), None, true,
                 ))
             }
@@ -702,15 +784,15 @@ impl ActivityView {
                 else {Page::new(header, content, bumper)},
             activity: Some(activity), items, refresh,
             theme: theme.clone(), fields, messages, root, root_source: None, utility_badge,
-            image: None, video: None, receive, attachment, loading: None, rendered: Cell::new(true),
+            image: None, video: None, picking_photo: None, receive, attachment, completed: Rc::default(),
+            loading: None, rendered: Cell::new(true),
             hidden_composer, composer_error: None,
         }
     }
 
     pub fn questions<'a>(activity: &'a chk::Activity, items: &'a [chk::Item]) -> Vec<&'a chk::Get> {
         match activity {
-            chk::Activity::Collect {gets, ..} => gets.iter().collect(),
-            chk::Activity::ViewAndEdit {..} => items.iter().filter_map(|item| match item {
+            chk::Activity::Collect {..} | chk::Activity::ViewAndEdit {..} => items.iter().filter_map(|item| match item {
                 chk::Item::Edit(get, _) => Some(get), chk::Item::Display(_) => None,
             }).collect(),
             _ => Vec::new(),
@@ -937,12 +1019,13 @@ impl ActivityView {
         let on_event = matches!(activity, chk::Activity::Collect {..})
             .then_some(ActivityView::collect_event as FlowEvent);
         let pages: Vec<Box<dyn AppPage>> = match activity {
-            chk::Activity::Collect {title, gets, mut instructions, finish} => {
-                let mut gets = gets.into_iter();
-                (0..gets.len().max(1)).map(|index| {
+            chk::Activity::Collect {steps, submit_label, finish} => {
+                let count = steps.len();
+                steps.into_iter().enumerate().map(|(index, step)| {
                     Box::new(ActivityView::new(ctx, theme, chk::Activity::Collect {
-                        title: title.clone(), gets: gets.next().into_iter().collect(),
-                        instructions: instructions.take(), finish: finish.clone(),
+                        steps: vec![step],
+                        submit_label: if index + 1 == count {submit_label.clone()} else {"Continue".into()},
+                        finish: finish.clone(),
                     }, root && index == 0, receive.clone())) as Box<dyn AppPage>
                 }).collect()
             }
@@ -970,13 +1053,14 @@ impl ActivityView {
         if *id != view.page.content.id() && !view.fields.iter().any(|(_, field)| field == id) {
             return vec![event];
         }
+        let completed = view.completed.borrow_mut().take();
         let complete = flow.index == flow.stored.len();
         let mut values = Vec::new();
         let valid = flow.stored.iter_mut().filter(|_| complete).chain(flow.current.iter_mut())
             .try_fold(true, |valid, page| {
                 let view = ActivityView::in_page(page.as_mut());
                 let answers = view.values();
-                let allowed = view.activity.as_ref().unwrap()
+                let allowed = completed.is_some() || view.activity.as_ref().unwrap()
                     .can_submit(&ctx.resource::<chk::Context>().unwrap(), &answers)?;
                 values.extend(answers);
                 Ok(valid && allowed)
@@ -993,40 +1077,69 @@ impl ActivityView {
             .unwrap_or_else(|| flow.current.as_mut().unwrap()).as_mut()).root;
         let view = ActivityView::in_page(flow.current.as_mut().unwrap().as_mut());
         let chk::Activity::Collect {finish, ..} = view.activity.as_ref().unwrap() else {return vec![];};
-        match finish(&ctx.resource::<chk::Context>().unwrap(), &values) {
-            Ok(chk::Outcome::Open(next)) if root => ActivityView::show(ctx, &view.theme, next, None),
-            Ok(chk::Outcome::Open(next)) => {
-                let next = ActivityView::flow(ctx, &view.theme, next, false, None);
+        let outcome = match completed.map(Ok).unwrap_or_else(|| {
+            finish(&ctx.resource::<chk::Context>().unwrap(), &values)
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => {view.submission_error(Some(error)); return vec![];}
+        };
+        let theme = view.theme.clone();
+        let receive = view.receive.clone();
+        if let chk::Outcome::Pending(pending) = outcome {
+            let completed = view.completed.clone();
+            let submitted = view.page.content.id();
+            let chk::Activity::Collect {steps, ..} = view.activity.as_ref().unwrap() else {unreachable!();};
+            ActivityView::pending(ctx, &theme, &steps[0].0, pending, move |ctx, outcome| {
+                *completed.borrow_mut() = Some(outcome);
+                ctx.emit(TextInputEvent::Submit {id: submitted});
+            });
+            return vec![];
+        }
+        if root && !matches!(&outcome, chk::Outcome::Push(_)) {
+            view.page.event(ctx, &LayoutTree::default(), Box::new(ptsd::events::TextInput::Focused(false)));
+            flow.stored.insert(flow.index, flow.current.take().unwrap());
+            let pages = flow.stored.drain(..).map(|mut page| {
+                let view = ActivityView::in_page(page.as_mut());
+                Box::new(ActivityView::new(
+                    ctx, &view.theme, view.activity.as_ref().unwrap().clone(), view.root, view.receive.clone(),
+                )) as Box<dyn AppPage>
+            }).collect();
+            *flow = Flow::new(pages, Some(ActivityView::collect_event));
+        }
+        match outcome {
+            chk::Outcome::Pending(_) => unreachable!(),
+            chk::Outcome::Push(next) => ActivityView::show(ctx, &theme, next, None),
+            chk::Outcome::Open(next) if root => ActivityView::show(ctx, &theme, next, None),
+            chk::Outcome::Open(next) => {
+                let next = ActivityView::flow(ctx, &theme, next, false, None);
                 ctx.emit(NavigationEvent::restart(next));
             }
-            Ok(chk::Outcome::Back(count)) => {
+            chk::Outcome::Back(count) => {
                 for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
             }
-            Ok(chk::Outcome::Confirmation {title, message, avatar}) => {
-                let theme = view.theme.clone();
+            chk::Outcome::Confirmation {title, message, avatar} => {
                 let next = ActivityView::confirmation(ctx, &theme, title, message, avatar);
                 let flow = Flow::new(vec![Box::new(next)], None);
                 if root {ctx.emit(NavigationEvent::push(flow));}
                 else {ctx.emit(NavigationEvent::restart(flow));}
             }
-            Ok(chk::Outcome::Select(item)) if view.receive.is_some() => {
-                let receive = view.receive.as_ref().unwrap().clone();
+            chk::Outcome::Select(item) if receive.is_some() => {
+                let receive = receive.unwrap();
                 ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
                     receive(ctx, Err(item.clone()));
                 }));
             }
-            Ok(chk::Outcome::Select(_)) if !root => ctx.emit(NavigationEvent::Reset),
-            Ok(chk::Outcome::Select(_)) => {}
-            Ok(chk::Outcome::None) if view.receive.is_some() => {
-                let receive = view.receive.as_ref().unwrap().clone();
+            chk::Outcome::Select(_) if !root => ctx.emit(NavigationEvent::Reset),
+            chk::Outcome::Select(_) => {}
+            chk::Outcome::None if receive.is_some() => {
+                let receive = receive.unwrap();
                 let value = values.remove(0);
                 ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
                     receive(ctx, Ok(value.clone()));
                 }));
             }
-            Ok(chk::Outcome::None) if !root => ctx.emit(NavigationEvent::Reset),
-            Ok(chk::Outcome::None) => {}
-            Err(error) => view.submission_error(Some(error)),
+            chk::Outcome::None if !root => ctx.emit(NavigationEvent::Reset),
+            chk::Outcome::None => {}
         }
         vec![]
     }
@@ -1097,7 +1210,7 @@ impl ActivityView {
     pub fn refresh_chat_composer(&mut self, ctx: &mut Context) {
         let Some(chk::Activity::ViewAndInput {content, ..}) = &self.activity else {return;};
         let Some(room) = content.iter().find_map(|display| match display {
-            chk::Display::Messages {room, ..} => Some(*room),
+            chk::Display::Messages {room, supplied: None, ..} => Some(*room),
             _ => None,
         }) else {return;};
         let app = ctx.resource::<chk::Context>().unwrap();
@@ -1227,57 +1340,55 @@ impl ActivityView {
         )
     }
 
-    pub fn refresh_identity_items(app: &chk::Context, items: &mut [chk::ListItem]) {
-        let me = app.air().me();
-        for item in items {
-            if let Some(chk::Visual::Identity(name)) = item.visual {
-                item.title = if name == me {
-                    format!("{} (You)", chk::profile::Profile::me(app).username)
-                } else {
-                    chk::profile::Profile::get(app, name).username
-                };
-            }
-        }
-    }
-
     pub fn visual_avatar(app: &chk::Context, visual: &chk::Visual) -> AvatarContent {
         match visual {
             chk::Visual::Icon(icon) => AvatarContent::icon(ActivityView::icon(icon), AvatarIconStyle::Secondary),
             chk::Visual::Identity(name) => ActivityView::identity_avatar(app, *name),
+            chk::Visual::Image(image) => AvatarContent::Image(image.clone()),
         }
     }
 
     pub fn list(ctx: &mut Context, theme: &Theme, items: Vec<chk::ListItem>, accounts: bool) -> ContentChildren {
         let app = ctx.resource::<chk::Context>().unwrap();
         let mut list = ContentChildren::recycled(items.into_iter().map(|item| {
-            let theme = theme.clone();
-            let content = item.visual.as_ref().map(|visual| match visual {
-                chk::Visual::Identity(name) if accounts => ActivityView::account_avatar(&app, *name),
-                visual => ActivityView::visual_avatar(&app, visual),
-            });
-            Box::new(move |_: &mut Context, _: Range<usize>| {
-                let flair = item.flair.as_ref().map(|(icon, tone)| {
-                    (ActivityView::icon(icon), ActivityView::tone_color(&theme, *tone))
-                });
-                let left = ListItemInfoLeft::new(
-                    &item.title, item.subtitle.as_deref(), None, flair,
-                ).with_badge(item.badge);
-                let avatar = content.clone().map(|content| Avatar::new(
-                    &theme, content, None, AvatarSize::Md, None,
-                ));
-                let mut on_click = item.action.clone().map(|action| ActivityView::callback(action, None));
-                vec![Box::new(ListItem::new(
-                    &theme, avatar, left,
-                    item.secondary.as_ref().map(|value| TitleSubtitle::new(value, None)),
-                    None, item.action.is_some().then_some(Icons::Forward),
-                    move |ctx: &mut Context, theme: &Theme| {
-                        if let Some(callback) = &mut on_click {callback(ctx, theme);}
-                    },
-                )) as Box<dyn Drawable>]
-            }) as Box<dyn ContentBuilder>
+            ActivityView::list_row(&app, theme, item, accounts)
         }).collect(), Column::start(16.0));
         list.expand(ctx);
         list
+    }
+
+    pub fn list_row(app: &chk::Context, theme: &Theme, item: chk::ListItem, accounts: bool) -> Box<dyn ContentBuilder> {
+        let theme = theme.clone();
+        let content = item.visual.as_ref().map(|visual| match visual {
+            chk::Visual::Identity(name) if accounts => ActivityView::account_avatar(app, *name),
+            visual => ActivityView::visual_avatar(app, visual),
+        });
+        Box::new(move |_: &mut Context, _: Range<usize>| {
+            let flair = item.flair.as_ref().map(|(icon, tone)| {
+                (ActivityView::icon(icon), ActivityView::tone_color(&theme, *tone))
+            });
+            let left = ListItemInfoLeft::new(
+                &item.title, item.subtitle.as_deref(), None, flair,
+            ).with_badge(item.badge);
+            let avatar = content.clone().map(|content| Avatar::new(
+                &theme, content, None, AvatarSize::Md, None,
+            ));
+            let mut on_click = item.action.clone().map(|action| ActivityView::callback(action, None));
+            vec![Box::new(ListItem::new(
+                &theme, avatar, left,
+                item.secondary.as_ref().map(|value| TitleSubtitle::new(value, None)),
+                None, item.action.is_some().then_some(Icons::Forward),
+                move |ctx: &mut Context, theme: &Theme| {
+                    if let Some(callback) = &mut on_click {callback(ctx, theme);}
+                },
+            )) as Box<dyn Drawable>]
+        })
+    }
+
+    pub fn search_results(ctx: &mut Context, theme: &Theme, activity: &chk::Activity, query: &str) -> Box<dyn Drawable> {
+        let app = ctx.resource::<chk::Context>().unwrap();
+        Box::new(Bin(Column::start(24.0), activity.results(&app, query).into_iter()
+            .map(|display| ActivityView::display(ctx, theme, display).0).collect::<Vec<_>>()))
     }
 
     pub fn display(ctx: &mut Context, theme: &Theme, display: chk::Display) -> (Box<dyn Drawable>, Option<MessageSource>) {
@@ -1332,7 +1443,36 @@ impl ActivityView {
             chk::Display::List {items, empty} => Box::new(ListItemSection::new(
                 theme, None, empty, ActivityView::list(ctx, theme, items, false),
             )),
-            chk::Display::Messages {room, messages: selected, on_select} => {
+            chk::Display::SectionedList {sections, empty} => {
+                let app = ctx.resource::<chk::Context>().unwrap();
+                let mut rows: Vec<Box<dyn ContentBuilder>> = Vec::new();
+                for (label, items) in sections.into_iter().filter(|(_, items)| !items.is_empty()) {
+                    let heading_theme = theme.clone();
+                    rows.push(Box::new(move |_: &mut Context, _: Range<usize>| {
+                        vec![Box::new(Text::new(
+                            &heading_theme, &label, TextSize::Md, TextStyle::Heading, Align::Left, None,
+                        )) as Box<dyn Drawable>]
+                    }));
+                    rows.extend(items.into_iter().map(|item| {
+                        ActivityView::list_row(&app, theme, item, false)
+                    }));
+                }
+                let mut rows = ContentChildren::recycled(rows, Column::start(16.0));
+                rows.expand(ctx);
+                Box::new(ListItemSection::new(theme, None, empty, rows))
+            }
+            chk::Display::Messages {room, messages: selected, supplied, on_select} => {
+                if let Some((messages, group, show_info)) = supplied {
+                    let entries = messages.into_iter().map(|(message, profile, status)| {
+                        (message, true, ActivityView::profile_hash(&profile), None, Some((profile, status)))
+                    }).collect();
+                    return (
+                        Box::new(ActivityView::message_list(
+                            ctx, theme, None, Rc::new(entries), on_select, group, show_info,
+                        )),
+                        None,
+                    );
+                }
                 let app = ctx.resource::<chk::Context>().unwrap();
                 let group = ChatRoom::get(&app, room).is_group();
                 let show_info = selected.is_none();
@@ -1409,7 +1549,7 @@ impl ActivityView {
                                 });
                                 (message, loaded, *authors.entry(subject).or_insert_with(|| {
                                     ActivityView::profile_hash(&chk::profile::Profile::get(&app, subject))
-                                }), sent)
+                                }), sent, None)
                             })
                             .collect::<Vec<_>>();
                         pending.retain(|id, _| active.contains(id));
@@ -1424,7 +1564,7 @@ impl ActivityView {
                 let snapshot = source.value();
                 let previous = snapshot.clone();
                 return (
-                    Box::new(ActivityView::message_list(ctx, theme, room, snapshot.1, on_select, group, show_info)),
+                    Box::new(ActivityView::message_list(ctx, theme, Some(room), snapshot.1, on_select, group, show_info)),
                     Some((previous, source)),
                 );
             }
@@ -1432,8 +1572,8 @@ impl ActivityView {
     }
 
     pub fn message_group_end(messages: &[MessageEntry], index: usize) -> bool {
-        let (message, _, _, sent) = &messages[index];
-        let Some((next, _, _, next_sent)) = messages.get(index + 1) else {return true;};
+        let (message, _, _, sent, supplied) = &messages[index];
+        let Some((next, _, _, next_sent, next_supplied)) = messages.get(index + 1) else {return true;};
         matches!(message.body,
             chk::messages::MessageContent::MemberAdded(_) | chk::messages::MessageContent::MemberLeft(_),
         ) || matches!(next.body,
@@ -1441,25 +1581,32 @@ impl ActivityView {
         )
             || message.author != next.author
             || (*sent == Some(Some(false))) != (*next_sent == Some(Some(false)))
+            || supplied.as_ref().map(|(_, status)| status) != next_supplied.as_ref().map(|(_, status)| status)
             || message.timestamp.abs_diff(next.timestamp) / 1_000_000_000 > 60
     }
 
     pub fn message_list(
-        ctx: &mut Context, theme: &Theme, room: chk::Id, messages: Rc<Vec<MessageEntry>>,
+        ctx: &mut Context, theme: &Theme, room: Option<chk::Id>, messages: Rc<Vec<MessageEntry>>,
         on_select: Option<chk::MessageActionFn>, group: bool, show_info: bool,
     ) -> ContentChildren {
         let theme = theme.clone();
-        let entries = messages.iter().enumerate().map(|(index, (message, loaded, _, sent))| {
+        let entries = messages.iter().enumerate().map(|(index, (message, loaded, _, sent, supplied))| {
             let group_end = ActivityView::message_group_end(&messages, index);
             let show_info = show_info && group_end;
             let gap = if group_end && index + 1 < messages.len() {16.0} else {0.0};
-            let (message, loaded, sent) = (message.clone(), *loaded, *sent);
+            let (message, loaded, sent, supplied) = (message.clone(), *loaded, *sent, supplied.clone());
             let sending_media = matches!(sent, Some(None | Some(false)));
             let (theme, on_select) = (theme.clone(), on_select.clone());
             let build: Box<dyn ContentBuilder> = Box::new(move |ctx: &mut Context, _: Range<usize>| {
                 let app = ctx.resource::<chk::Context>().unwrap();
-                let profile = chk::profile::Profile::get(&app, message.author);
+                let (profile, status) = supplied.clone().unwrap_or_else(|| (
+                    chk::profile::Profile::get(&app, message.author),
+                    sent.flatten().map(|sent| if sent {"Sent"} else {"Sending..."}.into()),
+                ));
                 let body = match message.body.clone() {
+                    chk::messages::MessageContent::Text(text) if supplied.is_some() => {
+                        MessageContent::Data(chk::Data::Text(text))
+                    }
                     chk::messages::MessageContent::Text(text) => match ptsd::media::Gif::pasted_url(&text) {
                         Some(url) => MessageContent::Gif(ptsd::media::Gif {
                             id: url.clone(), url: url.clone(), width: 200, height: 200, preview: url,
@@ -1490,13 +1637,13 @@ impl ActivityView {
                             pfp: profile.avatar_image().map(AvatarContent::Image).unwrap_or_default(),
                             username: profile.username, name: profile.name,
                         },
-                        status: sent.flatten().map(|sent| if sent {"Sent"} else {"Sending..."}.into()),
+                        status,
                         show_info,
                         media: (!loaded, false, None).into(),
                         on_click: Box::new(move |ctx: &mut Context, theme: &Theme| {
                             if let Some(on_select) = &on_select {
                                 let app = ctx.resource::<chk::Context>().unwrap();
-                                if visual {
+                                if visual && let Some(room) = room {
                                     let chat = ChatRoom::get(&app, room);
                                     let confirmed = chat.confirmed_message_ids(&app);
                                     let media = app.air().instances::<chk::media::Media>().list();
@@ -1561,7 +1708,7 @@ impl ActivityView {
             },
             _ => return,
         };
-        let chk::Display::Messages {room, messages: selected, on_select} = display else {return;};
+        let chk::Display::Messages {room, messages: selected, supplied: None, on_select} = display else {return;};
         let app = ctx.resource::<chk::Context>().unwrap();
         if selected.is_none() && header_hash != prev_header {
             self.page.header = ActivityView::room_header(&self.theme, &app, room, utility.as_ref());
@@ -1571,7 +1718,7 @@ impl ActivityView {
         if messages != previous {
             let mut old = self.page.content.1.clone();
             self.page.content.1.children_mut()[position] = Box::new(ActivityView::message_list(
-                ctx, &self.theme, room, messages, on_select, ChatRoom::get(&app, room).is_group(), selected.is_none(),
+                ctx, &self.theme, Some(room), messages, on_select, ChatRoom::get(&app, room).is_group(), selected.is_none(),
             ));
             self.page.content.1.retain_scroll_from(ctx, &old);
             let scrolled = self.page.content.children.scroll() > 0.0;
@@ -1615,9 +1762,23 @@ impl ActivityView {
                     on_click: ActivityView::callback(action.clone(), Some(id)),
                 }).collect::<Vec<_>>()
             }
+            chk::Get::Photo {..} => {
+                let label = if matches!(value, Some(chk::Value::Data(Some(chk::Data::Image(_))))) {
+                    "Change Photo"
+                } else {"Choose Photo"};
+                vec![ActionData {
+                    label: label.into(), active: None, icon: Icons::Photos,
+                    on_click: ActivityView::callback(chk::Action::PickImage, Some(id)),
+                }]
+            }
             chk::Get::Choice {..} | chk::Get::Avatar {..} | chk::Get::ScanQr {..} => vec![],
         };
         let mut children: Vec<Box<dyn Drawable>> = vec![];
+        if matches!(get, chk::Get::Photo {..})
+            && !matches!(value, Some(chk::Value::Data(Some(chk::Data::Image(_)))))
+        {
+            children.push(Box::new(pelican_ui::components::Icon::new(theme, Icons::Photos, None, 48.0)));
+        }
         children.push(match get {
             chk::Get::String {label, ..} => {
                 let value = match value {Some(chk::Value::String(value)) => Some(value.as_str()), _ => None};
@@ -1675,6 +1836,16 @@ impl ActivityView {
                     theme, id, content, Some((Icons::Edit, AvatarIconStyle::Secondary)), action,
                 ))
             }
+            chk::Get::Photo {..} => match value {
+                Some(chk::Value::Data(Some(chk::Data::Image(image)))) => {
+                    let width = (ctx.window.area().size.0 - 48.0).min(360.0).max(160.0);
+                    let height = width * image.dimensions.1 as f32 / image.dimensions.0 as f32;
+                    Box::new(Bin(Stack::new(
+                        Offset::Center, Offset::Center, Size::Static(width), Size::Static(height), Padding::default(),
+                    ), Some(image.clone())))
+                }
+                _ => Box::new(Bin(Stack::default(), None::<chk::Image>)),
+            },
             chk::Get::ScanQr {..} => {
                 let preset = match value {Some(chk::Value::String(value)) => Some(value.clone()), _ => None};
                 let on_find: Box<dyn QrCodeFound> = match receive {
@@ -1692,12 +1863,13 @@ impl ActivityView {
             }
         });
         if !solutions.is_empty() {
-            children.push(Box::new(QuickActions::new(theme, Offset::Start, solutions)));
+            let offset = if matches!(get, chk::Get::Photo {..}) {Offset::Center} else {Offset::Start};
+            children.push(Box::new(QuickActions::new(theme, offset, solutions)));
         }
         if matches!(get, chk::Get::ScanQr {..}) {
             children.push(Box::new(Bin(Stack::default(), None::<Alert>)));
         }
-        let layout = if matches!(get, chk::Get::Avatar {..} | chk::Get::ScanQr {..}) {
+        let layout = if matches!(get, chk::Get::Avatar {..} | chk::Get::Photo {..} | chk::Get::ScanQr {..}) {
             Column::center(16.0)
         } else {
             Column::start(16.0)
@@ -1733,6 +1905,9 @@ impl ActivityView {
             }).unwrap().content() {
                 AvatarContent::Image(image) => Some(chk::Data::Image(image.clone())), AvatarContent::Icon(..) => None,
             }),
+            chk::Get::Photo {..} => chk::Value::Data(children.iter_mut().find_map(|child| {
+                child.downcast_mut::<Bin<Stack, Option<chk::Image>>>()
+            }).unwrap().1.clone().map(chk::Data::Image)),
             chk::Get::ScanQr {..} => chk::Value::String(children.iter_mut().find_map(|child| {
                 child.downcast_mut::<QRCodeScanner>()
             }).unwrap().found().unwrap_or_default()),
@@ -1752,7 +1927,7 @@ impl ActivityView {
                 children.last_mut().unwrap().downcast_mut::<Bin<Stack, Option<Alert>>>().unwrap().1 =
                     error.map(|error| Alert::danger(theme, &error, None));
             }
-            chk::Get::Choice {..} | chk::Get::Avatar {..} | chk::Get::Select {..} => {}
+            chk::Get::Choice {..} | chk::Get::Avatar {..} | chk::Get::Photo {..} | chk::Get::Select {..} => {}
         }
     }
     pub fn callback(action: chk::Action, target: Option<Uuid>) -> Box<dyn pelican_ui::Callback> {
@@ -1785,6 +1960,16 @@ impl ActivityView {
                     ctx.emit(NavigationChanged);
                 }
                 match result {
+                    Ok(chk::Outcome::Pending(pending)) => {
+                        let completed_theme = theme.clone();
+                        let label = action.label().to_string();
+                        ActivityView::pending(ctx, theme, action.label(), pending, move |ctx, outcome| {
+                            ActivityView::action_callback(chk::Action::run(label.clone(), move |_| {
+                                Ok(outcome.clone())
+                            }), target, replace)(ctx, &completed_theme);
+                        });
+                    }
+                    Ok(chk::Outcome::Push(activity)) => ActivityView::show(ctx, theme, activity, None),
                     Ok(chk::Outcome::Confirmation {title, message, avatar}) => {
                         let next = ActivityView::confirmation(ctx, theme, title, message, avatar);
                         ctx.emit(NavigationEvent::restart(Flow::new(vec![Box::new(next)], None)));
@@ -1815,7 +2000,8 @@ impl ActivityView {
                                 activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
                                 theme: loading_theme.clone(), fields: vec![], messages: vec![],
                                 root: false, root_source: None, utility_badge: Watch::shared(false),
-                                image: None, video: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                                image: None, video: None, picking_photo: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                                completed: Rc::default(),
                                 loading: None, rendered: Cell::new(true), hidden_composer: None, composer_error: None,
                             }) as Rc<PageLoader>
                         });
@@ -1908,9 +2094,10 @@ impl ActivityView {
                             ActivityView {
                                 page, activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
                                 theme: loading_theme.clone(), fields: vec![], messages: vec![],
-                                root: false, root_source: None, utility_badge: Watch::shared(false), image, video,
+                                root: false, root_source: None, utility_badge: Watch::shared(false), image, video, picking_photo: None,
                                 receive: (!matches!(action, chk::Action::TakePhoto)).then(|| receive.clone()),
-                                attachment: Rc::new(RefCell::new(None)), loading: None, rendered: Cell::new(true),
+                                attachment: Rc::new(RefCell::new(None)), completed: Rc::default(),
+                                loading: None, rendered: Cell::new(true),
                                 hidden_composer: None, composer_error: None,
                             }
                         }) as Rc<PageLoader>
@@ -1949,7 +2136,8 @@ impl ActivityView {
                     activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
                     theme: loading_theme.clone(), fields: vec![], messages: vec![],
                     root: false, root_source: None, utility_badge: Watch::shared(false), image: None,
-                    video: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                    video: None, picking_photo: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                    completed: Rc::default(),
                     loading: None, rendered: Cell::new(true), hidden_composer: None, composer_error: None,
                 }
             }) as Rc<PageLoader>
@@ -1960,7 +2148,8 @@ impl ActivityView {
             activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
             theme: theme.clone(), fields: vec![], messages: vec![],
             root: false, root_source: None, utility_badge: Watch::shared(false), image: None,
-            video: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+            video: None, picking_photo: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+            completed: Rc::default(),
             loading: Some(loading), rendered: Cell::new(false), hidden_composer: None, composer_error: None,
         }
     }
@@ -2095,7 +2284,8 @@ impl ActivityView {
                     activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
                     theme: loading_theme.clone(), fields: vec![], messages: vec![],
                     root: false, root_source: None, utility_badge: Watch::shared(false),
-                    image: None, video: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                    image: None, video: None, picking_photo: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                    completed: Rc::default(),
                     loading: None, rendered: Cell::new(true), hidden_composer: None, composer_error: None,
                 }
             }) as Rc<PageLoader>
@@ -2132,8 +2322,9 @@ impl ActivityView {
                     ), None),
                     activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
                     theme: loading_theme.clone(), fields: Vec::new(), messages: vec![], root: false, root_source: None,
-                    utility_badge: Watch::shared(false), image: None, video: None, receive: None,
-                    attachment: Rc::new(RefCell::new(None)), loading: None, rendered: Cell::new(true),
+                    utility_badge: Watch::shared(false), image: None, video: None, picking_photo: None, receive: None,
+                    attachment: Rc::new(RefCell::new(None)), completed: Rc::default(),
+                    loading: None, rendered: Cell::new(true),
                     hidden_composer: None, composer_error: None,
                 }) as Rc<PageLoader>
             });
@@ -2257,14 +2448,96 @@ impl Drawable for ActivityView {
                 }) as ListenCallback
             }));
         }
+        if let Some((id, picked)) = &mut self.picking_photo {
+            let id = *id;
+            waits.push(Box::pin(async move {
+                let image = picked.next().await.ok();
+                Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
+                    let view = target.downcast_mut::<ActivityView>().unwrap();
+                    view.picking_photo = None;
+                    if let Some(image) = image {view.set_photo(ctx, id, image);}
+                }) as ListenCallback
+            }));
+        }
         Box::pin(ChangeHandler::select(waits))
     }
 }
 
 impl ActivityView {
+    fn pending(
+        ctx: &mut Context, theme: &Theme, title: &str, pending: chk::PendingOutcome,
+        complete: impl Fn(&mut Context, chk::Outcome) + Clone + 'static,
+    ) {
+        let owner = ctx.resource::<chk::Context>().unwrap().air().me();
+        let header = Header::stack(theme, title, None);
+        let (loading_theme, loading_header) = (theme.clone(), header.clone());
+        let view = ActivityView::deferred(theme, header, None, async move {
+            let mut result = pending.await;
+            while let Ok(chk::Outcome::Pending(pending)) = result {result = pending.await;}
+            Rc::new(move |ctx: &mut Context| {
+                let error = match &result {
+                    Ok(outcome) => {
+                        let (complete, outcome) = (complete.clone(), outcome.clone());
+                        if ctx.resource::<chk::Context>().unwrap().air().me() == owner {
+                            ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                                if ctx.resource::<chk::Context>().unwrap().air().me() == owner {
+                                    complete(ctx, outcome.clone());
+                                }
+                            }));
+                        }
+                        None
+                    }
+                    Err(message) => Some(message.clone()),
+                };
+                ActivityView {
+                    page: Page::new(loading_header.clone(), Content::new(
+                        Offset::Start, error.map(|message| {
+                            Box::new(Alert::danger(&loading_theme, &message, None)) as Box<dyn Drawable>
+                        }).into_iter().collect(),
+                        Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true),
+                    ), None),
+                    activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
+                    theme: loading_theme.clone(), fields: vec![], messages: vec![],
+                    root: false, root_source: None, utility_badge: Watch::shared(false),
+                    image: None, video: None, picking_photo: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                    completed: Rc::default(),
+                    loading: None, rendered: Cell::new(true), hidden_composer: None, composer_error: None,
+                }
+            }) as Rc<PageLoader>
+        });
+        ActivityView::show_native(ctx, view);
+    }
+
+    fn set_photo(&mut self, ctx: &mut Context, id: Uuid, image: chk::Image) {
+        let Some(activity) = self.activity.clone() else {return;};
+        let items = self.items.borrow();
+        for (get, (position, field)) in ActivityView::questions(&activity, &items).iter().zip(&self.fields) {
+            if *field == id && matches!(get, chk::Get::Photo {..}) {
+                self.page.content.1.children_mut()[*position] = ActivityView::input(
+                    ctx, &self.theme, id, get,
+                    Some(&chk::Value::Data(Some(chk::Data::Image(image)))),
+                    matches!(activity, chk::Activity::Collect {..}), None,
+                );
+                self.page.content.refresh(ctx);
+                return;
+            }
+        }
+    }
+
     fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
         if self.loading.is_some() {return vec![event];}
         if self.receive_gif(ctx, event.as_ref()) {return vec![];}
+        if let Some(ptsd::avatar::AvatarEvent::Upload(id)) = event.downcast_ref()
+            && let Some(activity) = &self.activity
+        {
+            let items = self.items.borrow();
+            if ActivityView::questions(activity, &items).iter().zip(&self.fields)
+                .any(|(get, (_, field))| field == id && matches!(get, chk::Get::Photo {..}))
+            {
+                self.picking_photo = Some((*id, ctx.hardware.pick()));
+                return vec![];
+            }
+        }
         if event.downcast_ref::<NavigationChanged>().is_some() {
             if self.root_source.is_some() {self.refresh_root(ctx);}
             if self.refresh.is_some() {
@@ -2274,16 +2547,12 @@ impl ActivityView {
                     let next = self.messages[index].1.1.value();
                     if next != self.messages[index].1.0 {self.refresh_messages(ctx, index, next);}
                 }
-                let app = ctx.resource::<chk::Context>().unwrap();
-                let search_empty = if let Some(chk::Activity::Search {items, empty, ..}) = self.activity.as_mut() {
-                    ActivityView::refresh_identity_items(&app, items);
-                    Some(empty.clone())
-                } else {None};
-                if let Some(empty) = search_empty {
+                if let Some(activity @ chk::Activity::Search {..}) = &self.activity {
                     let query = self.page.content.1.children()[0].downcast_ref::<TextInput>().unwrap().value();
-                    self.page.content.1.children_mut()[1] = ActivityView::display(ctx, &self.theme, chk::Display::List {
-                        items: self.activity.as_ref().unwrap().results(&query), empty,
-                    }).0;
+                    let mut results = ActivityView::search_results(ctx, &self.theme, activity, &query);
+                    results.retain(ctx, self.page.content.1.children()[1].as_ref());
+                    self.page.content.1.children_mut()[1] = results;
+                    self.page.content.refresh(ctx);
                 }
             }
             self.refresh_chat_composer(ctx);
@@ -2308,17 +2577,17 @@ impl ActivityView {
             self.submit(ctx);
             return vec![];
         }
-        if let Some(chk::Activity::Search {empty, ..}) = &self.activity
+        if let Some(activity @ chk::Activity::Search {..}) = &self.activity
             && let Some(TextInputEvent::Changed {id, value} | TextInputEvent::Set {id, value}) = event.downcast_ref()
             && *id == self.page.content.1.children()[0].downcast_ref::<TextInput>().unwrap().id()
         {
-            self.page.content.1.children_mut()[1] = ActivityView::display(ctx, &self.theme, chk::Display::List {
-                items: self.activity.as_ref().unwrap().results(value), empty: empty.clone(),
-            }).0;
+            self.page.content.1.children_mut()[1] =
+                ActivityView::search_results(ctx, &self.theme, activity, value);
+            self.page.content.refresh(ctx);
             self.page.content.children.set_scroll(0.0);
         }
         if let Some(chk::Activity::ViewAndInput {content, ..}) = &self.activity {
-            let is_room = content.iter().any(|display| matches!(display, chk::Display::Messages {..}));
+            let is_room = content.iter().any(|display| matches!(display, chk::Display::Messages {supplied: None, ..}));
             if is_room {
                 let id = self.hidden_composer.as_mut().or(self.page.bumper.as_mut())
                     .unwrap().message_bar().unwrap().field().id();
@@ -2363,7 +2632,8 @@ impl ActivityView {
                             activity: None, items: Rc::new(RefCell::new(vec![])), refresh: None,
                             theme: loading_theme.clone(), fields: vec![], messages: vec![],
                             root: false, root_source: None, utility_badge: Watch::shared(false),
-                            image: None, video: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                            image: None, video: None, picking_photo: None, receive: None, attachment: Rc::new(RefCell::new(None)),
+                            completed: Rc::default(),
                             loading: None, rendered: Cell::new(true), hidden_composer: None, composer_error: None,
                         }) as Rc<PageLoader>
                     });

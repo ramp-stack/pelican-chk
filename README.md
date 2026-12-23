@@ -18,13 +18,18 @@ pelican_chk::run!(Orange, |ctx| {
 ```
 
 `Application::new` creates the CHK context and renders the app's roots. The initial
-account is public when no accounts are saved; existing and linked accounts retain their
-own visibility. The `run!` macro adapts `Application` to Prism internally; app code does
-not need to import or return `Drawable`.
+account is public when no accounts are saved. Register `chk::profile::ProfileVisibility::Private`
+in the setup callback to create a private initial account. This only initializes a missing
+account cache; existing and linked accounts retain their own visibility and identity.
+The `run!` macro adapts `Application` to Prism internally; app code does not need to import
+or return `Drawable`.
 
 Apps receiving contact invitations register `Invitations<chk::Name>` with
 `ctx.set_resource` before constructing `Application`. The bridge attaches the
 invitation handler and processes incoming links through its change listener.
+Apps with another link format implement `chk::App::open_link`, returning the action for
+a recognized URL. The bridge queues these URLs and dispatches them through the same
+native listener, preserving any registered contact invitation handler.
 
 Apps using moderation register `moderation::ModerationConfig` through the same setup
 callback. The bridge invokes moderation initialization for all saved accounts at
@@ -50,10 +55,31 @@ when returning through navigation. Relevant changes rebuild the view with its la
 title and preserve the scroll position. Ordinary unfiltered views keep their existing
 collection-wide refresh behavior.
 
-`Activity::Collect` becomes a flow with one `Get` per page. Continue validates the
-current question and advances; on the last page it submits all answers in their
-original order. Back returns to the existing input widgets. An empty collection
-keeps a single confirmation page, and submission errors stay on the last page.
+`Action::run_async` and `Outcome::pending` open a navigable blank page before polling
+their local future. Back drops that page's work. A completed outcome resumes at the
+originating action or form, so its navigation counts remain unchanged and a form's
+finish callback runs only once. An asynchronous error appears on the temporary page;
+Back returns to the original controls for retry. Completion navigation is ignored if
+the active account has changed.
+
+`Activity::search_with` supplies current result displays for initial rendering, query
+changes, and returning to the search page. Returning preserves its query and scroll
+position; a changed query starts at the top. `Display::sectioned_list` renders headings
+and rows in one recycled collection, sharing the same bounded window across sections.
+Ordinary lists also recycle automatically. List rows support `Visual::Image` for photos
+that are independent of an AIR profile.
+
+`Activity::form` presents each supplied step as one page with its ordered displays,
+inputs, and initial values. Earlier steps use Continue; the last step uses the
+supplied submission label and submits all answers in their original order.
+`Activity::collect` supplies one question per step, or one confirmation page for
+an empty collection. Back returns to the existing input widgets, and failed
+submissions retain the answers. A successful root form resets to its first step
+and initial values before presenting the result, ready for the next entry.
+
+`Outcome::Push(activity)` opens a nested activity without replacing or resetting the
+current form, so a restriction notice can keep an unfinished message underneath.
+`Visual::Image` supplies a prepared avatar for a root, list row, or confirmation.
 
 For a library app with a desktop companion binary, use the existing library name in
 the binary's entry point. For example, when the library is named `main`:
@@ -71,6 +97,12 @@ shows all visible messages; `Some(ids)` shows those messages in room order, and 
 empty vector shows none. The bridge watches AIR changes and refreshes the message
 list while preserving its composer and the other inputs. Native scrolling renders
 up to 20 message rows at a time.
+
+`Display::room_messages` accepts an app-supplied snapshot of messages, author profiles,
+and optional status strings. It uses the same room-message components without looking
+up a CHK ChatRoom, changing its read state, or expanding text links into remote media.
+The owning activity supplies its contract watchers and read behavior. This supports
+Martian Mail's existing contracts, received-content warnings, and Queued/Stored labels.
 
 Outgoing message groups show `Sent` or `Sending...` beside their timestamp. AIR's
 confirmed message IDs are read once per snapshot, and confirmation changes update
